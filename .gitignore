@@ -35,3 +35,9 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Generated manifests are recreated by scripts/import_potholes.py
+/splits/*.csv
+/splits/*.manifest.json
+*.pt
+*.joblib
