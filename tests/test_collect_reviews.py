@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 spec = importlib.util.spec_from_file_location(
-    "collector", Path(__file__).resolve().parents[1] / "scripts/collect_reviews.py")
+    "collector", Path(__file__).resolve().parents[1] / "scripts/prepare_data.py")
 collector = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(collector)
 

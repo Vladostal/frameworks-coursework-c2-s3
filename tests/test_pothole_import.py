@@ -7,8 +7,8 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from import_potholes import extract_train
-from prepare_image_full import originals
+from prepare_data import extract_train
+from image_utils import originals
 
 
 class PotholeImport(unittest.TestCase):

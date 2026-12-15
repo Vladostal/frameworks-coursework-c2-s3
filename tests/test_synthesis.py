@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-import synth_text as text
+import text_utils as text
 try:
-    import synth_images as images
+    import image_utils as images
     import numpy as np
     from PIL import Image
 except ImportError:
