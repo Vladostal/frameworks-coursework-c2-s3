@@ -1,4 +1,3 @@
-# Окружение и кеши
 .venv*/
 venv/
 env/
@@ -6,8 +5,8 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 *.egg-info/
-
-# IDE и временные файлы
+.ruff_cache/
+.pytest_cache/
 .idea/
 .vscode/
 .DS_Store
@@ -17,27 +16,11 @@ Thumbs.db
 *.tmp
 *.swp
 *~
-
-# Исходные данные и промежуточный сбор остаются локально
-/data/*
-!/data/manual/
-/data/manual/*
-!/data/manual/text/
-/data/manual/text/*
-!/data/manual/text/annotator.html
-!/data/manual/text/dataset.csv
-!/data/manual/text/dual_annotation_summary.json
-!/data/manual/text/dual_annotations.csv
-!/data/manual/text/sources.csv
-*.zip
-
-# Учётные данные
 .env
 .env.*
-!.env.example
-
-# Generated manifests are recreated by scripts/import_potholes.py
-/splits/*.csv
-/splits/*.manifest.json
+*.zip
 *.pt
 *.joblib
+
+# Исходники и новые расчёты хранятся локально.
+/data/
