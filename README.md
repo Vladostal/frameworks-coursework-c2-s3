@@ -1,6 +1,6 @@
 # Как ручная разметка и синтетика влияют на качество моделей
 
-[Отчёт с графиками](docs/report.pdf) · [Результаты 40 запусков](docs/results/results.csv) · [Журнал работ](docs/journal.docx) · [Задание](https://docs.google.com/document/d/11FImvh4eHeRWtcnD9d7clp5odWMGEvZi_blaD6-a8go/edit)
+[Отчёт с графиками](docs/report.pdf) · [Журнал работ](docs/journal.docx) · [Задание](https://docs.google.com/document/d/11FImvh4eHeRWtcnD9d7clp5odWMGEvZi_blaD6-a8go/edit)
 
 Определяем эмоции в русском тексте и ищем ямы на фотографиях дорог.
 Для каждой задачи сравниваем четыре набора данных на пяти разбиениях.
@@ -32,15 +32,15 @@
 
 | Источник | Ручная разметка | Принятая синтетика |
 |---|---|---|
-| [CEDR-M7](https://huggingface.co/datasets/Aniemore/cedr-m7), 7 528 текстов | [350 отзывов](docs/annotation/text_sources.csv) | 3 764 перефразирования и 3 764 перевода через английский |
-| [Roboflow](https://universe.roboflow.com/project-ssayl/potholes-detection-d4rma), 11 068 учебных фото | [100 фото](docs/annotation/image_sources.csv), из них 99 с рамками для обучения | 2 700 переносов ям по контуру и 300 кадров с заполнением маски |
+| [CEDR-M7](https://huggingface.co/datasets/Aniemore/cedr-m7), 7 528 текстов | 350 отзывов | 3 764 перефразирования и 3 764 перевода через английский |
+| [Roboflow](https://universe.roboflow.com/project-ssayl/potholes-detection-d4rma), 11 068 учебных фото | 100 фото, из них 99 с рамками для обучения | 2 700 переносов ям по контуру и 300 кадров с заполнением маски |
 
 Для синтеза выбрали 3 000 исходных кадров. На каждом разбиении для обучения берём
 3 000 фото из разрешённых групп. Проверочная часть одинакова для всех четырёх вариантов.
 Исключаем синтетику, если исходник или донор попал в проверочную группу.
 Тест и резерв в работе не участвуют.
 
-[Правила для текстов](docs/annotation/codebook_text.md) · [Правила для фото](docs/annotation/codebook_images.md) · [Разметчик отзывов](docs/annotation/annotator.html) · [Журнал запросов к языковой модели](docs/results/llm.csv)
+[Правила для текстов](docs/annotation/codebook_text.md) · [Правила для фото](docs/annotation/codebook_images.md)
 
 В исходной разметке нет времени на каждый пример. На одну эмоцию приходится от 23 до 73 отзывов.
 Лицензия отзывов не указана. Выборки из 100 текстов и 100 фото просмотрел помощник.
@@ -53,7 +53,6 @@ uv и Jupyter. Выполните в корне проекта на macOS или
 
 ```bash
 uv sync --locked
-uv run --locked python -m unittest discover -s tests
 ```
 
 Выберите в Jupyter ядро из `.venv`. Ноутбуки обучения по умолчанию читают сохранённые результаты.
@@ -71,7 +70,7 @@ uv run --locked python -m unittest discover -s tests
 
 [Общие пути и настройки](scripts/common.py) задают число разбиений и начальное значение 42 для генератора случайных чисел.
 [Списки разбиений](splits/) общие для подготовки данных и обучения.
-В [таблице результатов](docs/results/results.csv) столбцы `score` и `noisy` хранят оценки до и после искажения в долях.
+В [таблице результатов](docs/results/results.csv) сохранены метрики всех 40 запусков. При повторном обучении код сверяет с ними свежие результаты.
 
 ## Библиотеки
 
