@@ -7,7 +7,6 @@ import unicodedata
 from collections import Counter, defaultdict
 from time import perf_counter
 
-import numpy as np
 import openpyxl
 from common import (
     FOLDS,
@@ -21,6 +20,7 @@ from common import (
     datasets,
     peak_memory,
     read_rows,
+    write_rows,
 )
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import f1_score
@@ -28,9 +28,26 @@ from sklearn.multiclass import OneVsRestClassifier
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import MultiLabelBinarizer
 from sklearn.svm import LinearSVC
+from text_experiment import (
+    class_scores,
+    coverage,
+    disgust_answers,
+    quality,
+    select_labels,
+    training_sets,
+)
 
 SYNTH = SYNTH_TEXT / "synth.csv"
-LABELS = {"neutral", "happiness", "sadness", "enthusiasm", "fear", "anger", "disgust"}
+EMOTIONS = {
+    "neutral": "Нейтральная",
+    "happiness": "Радость",
+    "sadness": "Печаль",
+    "enthusiasm": "Удивление",
+    "fear": "Страх",
+    "anger": "Гнев",
+    "disgust": "Отвращение",
+}
+LABELS = set(EMOTIONS)
 
 
 def normalize(s):
@@ -131,14 +148,31 @@ def reviews():
 def synthetic_rows(source):
     """Сверяет метки каждого нового текста с метками его исходника."""
     parents = {r["id"]: r["labels"] for r in source}
-    check_version(SYNTH, "c962ba9865b595601847f639590f80ef51ab2a3d76a35798efa7256f5b7f9c39")
+    check_version(SYNTH, "c267553d9ca7b21731966107d38d1913ab310f7a71673186bf42414cf6ff7fe9")
     rows = read_rows(SYNTH)
+    validate_synthetic(rows)
     for row in rows:
         check_text(row)
         labels = parents.get(row["source_id"], "")
         if set(labels.split(";")) != set(row["labels"].split(";")):
             raise ValueError(f"Проверьте исходник текста {row['id']}")
     return rows
+
+
+def validate_synthetic(rows):
+    """Проверяет число примеров, охват семи меток и повторы исходников."""
+    counts = Counter(row["method"] for row in rows)
+    if counts != {"paraphrase_llm": 3764, "backtranslation_ru_en_ru": 3764}:
+        raise ValueError("Ожидалось по 3764 текста каждого вида")
+    if len({r["id"] for r in rows}) != len(rows):
+        raise ValueError("Повторяется номер нового текста")
+    if len({normalize(r["text"]) for r in rows}) != len(rows):
+        raise ValueError("Повторяется текст")
+    if len({(r["source_id"], r["method"]) for r in rows}) != len(rows):
+        raise ValueError("Исходник использован повторно в одном способе")
+    present = {label for group in labels_of(rows) for label in group}
+    if present != LABELS:
+        raise ValueError(f"Проверьте набор эмоций: {present ^ LABELS}")
 
 
 def labels_of(rows):
@@ -160,18 +194,14 @@ def model(seed):
         ]
     )
     classifier = OneVsRestClassifier(
-        LinearSVC(C=1.0, class_weight="balanced", random_state=seed)
+        LinearSVC(C=1.0, loss="squared_hinge", class_weight="balanced", random_state=seed)
     )
     return Pipeline([("features", features), ("classifier", classifier)])
 
 
 def predict(pipeline, texts):
     """Выбирает эмоции с положительной оценкой или одну лучшую."""
-    scores = pipeline.decision_function(texts)
-    predicted = scores > 0
-    missing = np.flatnonzero(~predicted.any(axis=1))
-    predicted[missing, scores[missing].argmax(axis=1)] = True
-    return predicted
+    return select_labels(pipeline.decision_function(texts))
 
 
 def with_typos(text, rng):
@@ -225,20 +255,59 @@ def split_texts(source, manual, synthetic):
         yield fold, variants, validation
 
 
-def fit_model(training, encoder):
-    """Обучает словарь и семь классификаторов на выбранных строках."""
+def run_trial(key, training, base_size, encoder, texts, truth, typos):
+    """Обучает модель и сравнивает её ответы на обучении и проверке."""
+    examples = [row["text"] for row in training]
+    target = encoder.transform(labels_of(training))
     pipeline = model(SEED)
-    pipeline.fit([row["text"] for row in training], encoder.transform(labels_of(training)))
-    return pipeline
+    start = perf_counter()
+    pipeline.fit(examples, target)
+    seconds = perf_counter() - start
+
+    _, train = quality(target, pipeline.decision_function(examples))
+    scores = pipeline.decision_function(texts)
+    clean, valid = quality(truth, scores)
+    noisy = predict(pipeline, typos)
+    words = pipeline["features"].named_transformers["word"]
+    word_coverage, pair_coverage = coverage(words, texts)
+    metrics = {
+        **key,
+        "train": len(training),
+        "validation": len(texts),
+        "seconds": seconds,
+        "process_rss_bytes": peak_memory(),
+        "features": pipeline["classifier"].n_features_in_,
+        **{"train_" + name: value for name, value in train.items()},
+        **valid,
+        "gap": train["score"] - valid["score"],
+        "secondary": f1_score(truth, clean, average="micro", zero_division=0),
+        "noisy": f1_score(truth, noisy, average="macro", zero_division=0),
+        "word_coverage": word_coverage,
+        "pair_coverage": pair_coverage,
+    }
+    classes = class_scores(key, encoder.classes_, target, base_size, truth, clean)
+    return pipeline, metrics, classes, scores
 
 
-def train_texts(output):
-    """Сравнивает четыре набора текстов на пяти разбиениях."""
+def train_texts(output, save_models=True):
+    """Сравнивает полные наборы и равные добавки на пяти разбиениях."""
     import joblib
 
+    output.mkdir(parents=True, exist_ok=True)
     source = source_rows()
     encoder = MultiLabelBinarizer(classes=sorted(LABELS)).fit([[]])
-    results, curve = [], []
+    results, diagnostics, classes, rare = [], [], [], []
+    main_fields = (
+        "fold",
+        "variant",
+        "train",
+        "validation",
+        "seconds",
+        "process_rss_bytes",
+        "score",
+        "secondary",
+        "noisy",
+    )
     for fold, variants, validation in split_texts(
         source, reviews(), synthetic_rows(source)
     ):
@@ -246,45 +315,26 @@ def train_texts(output):
         truth = encoder.transform(labels_of(validation))
         rng = random.Random(SEED + fold)
         typos = [with_typos(text, rng) for text in texts]
-        for name, training in variants.items():
-            start = perf_counter()
-            pipeline = fit_model(training, encoder)
-            seconds = perf_counter() - start
-            clean = predict(pipeline, texts)
-            noisy = predict(pipeline, typos)
-            results.append(
-                {
-                    "task": "text",
-                    "fold": fold,
-                    "variant": name,
-                    "train": len(training),
-                    "validation": len(validation),
-                    "seconds": seconds,
-                    "process_rss_bytes": peak_memory(),
-                    "score": f1_score(truth, clean, average="macro", zero_division=0),
-                    "secondary": f1_score(truth, clean, average="micro", zero_division=0),
-                    "noisy": f1_score(truth, noisy, average="macro", zero_division=0),
-                }
+        for name, seed, share, rows in training_sets(variants):
+            key = {"fold": fold, "variant": name, "seed": seed, "share": share}
+            pipeline, row, detail, scores = run_trial(
+                key, rows, len(variants["base"]), encoder, texts, truth, typos
             )
-            joblib.dump(
-                (pipeline, encoder.classes_), output / f"{fold}_{name}.joblib", compress=3
-            )
-        curve.extend(learning_curve(fold, variants["base"], validation, encoder))
+            diagnostics.append(row)
+            classes.extend(detail)
+            if share == 1 and name in variants:
+                results.append({"task": "text", **{k: row[k] for k in main_fields}})
+                rare.extend(
+                    disgust_answers(fold, name, validation, encoder.classes_, scores)
+                )
+                if save_models:
+                    joblib.dump(
+                        (pipeline, encoder.classes_),
+                        output / f"{fold}_{name}.joblib",
+                        compress=3,
+                    )
         print(f"Готово разбиение {fold}")
-    np.savetxt(output / "learning.csv", curve, delimiter=",")
-    return results, np.array(curve)
-
-
-def learning_curve(fold, base, validation, encoder):
-    """Измеряет качество при разном числе исходных текстов."""
-    shuffled = base.copy()
-    random.Random(SEED).shuffle(shuffled)
-    for fraction in (0.25, 0.5, 0.75, 1):
-        training = shuffled[: round(fraction * len(shuffled))]
-        pipeline = fit_model(training, encoder)
-        scores = []
-        for sample in (training, validation):
-            truth = encoder.transform(labels_of(sample))
-            result = predict(pipeline, [row["text"] for row in sample])
-            scores.append(f1_score(truth, result, average="macro", zero_division=0))
-        yield [fold, fraction, *scores]
+    write_rows(output / "text_diagnostics.csv", list(diagnostics[0]), diagnostics)
+    write_rows(output / "text_classes.csv", list(classes[0]), classes)
+    write_rows(output / "disgust.csv", list(rare[0]), rare)
+    return results

@@ -145,7 +145,7 @@ def select_fold(rows, fold, count=3000):
 def synthetic_manifest():
     """Проверяет и читает список готовых кадров и их источников."""
     check_version(
-        MANIFEST, "0327faf641506341aa509cfc977432965fc473d54822ed7db53eb4740d918e2d"
+        MANIFEST, "725e29df225bcb99735d2c6bf111e60ba84215ac69b1400a427944debd501e62"
     )
     return read_rows(MANIFEST)
 
@@ -420,11 +420,12 @@ def objective(logits, prediction, heat, target, center):
 
 def iou(box, others):
     """Делит площадь пересечения рамок на площадь их объединения."""
-    low = np.maximum(box[:2], others[:, :2])
-    high = np.minimum(box[2:], others[:, 2:])
-    overlap = np.maximum(0, high - low).prod(axis=1)
-    areas = (others[:, 2:] - others[:, :2]).prod(axis=1)
-    return overlap / np.maximum((box[2:] - box[:2]).prod() + areas - overlap, 1e-10)
+    low = np.maximum(box[..., :2], others[..., :2])
+    high = np.minimum(box[..., 2:], others[..., 2:])
+    overlap = np.maximum(0, high - low).prod(axis=-1)
+    first = (box[..., 2:] - box[..., :2]).prod(axis=-1)
+    second = (others[..., 2:] - others[..., :2]).prod(axis=-1)
+    return overlap / np.maximum(first + second - overlap, 1e-10)
 
 
 def decode(logits, geometry):
@@ -443,44 +444,59 @@ def decode(logits, geometry):
             .clamp(0, 1)
             .numpy()
         )
+        # Рамки уже упорядочены от большей оценки к меньшей.
         chosen = []
-        for candidate in np.flatnonzero(scores[image].numpy() > 0.001):
-            if not chosen or not (iou(boxes[candidate], boxes[chosen]) > 0.5).any():
+        overlaps = iou(boxes[:, None], boxes) > 0.5
+        keep = scores[image].numpy() > 0.001
+        for candidate in np.flatnonzero(keep):
+            if keep[candidate]:
                 chosen.append(candidate)
+                keep[overlaps[candidate]] = False
         detections.append((scores[image].numpy()[chosen], boxes[chosen]))
     return detections
 
 
-def average_precision(predictions, truth, threshold):
-    """Усредняет точность поиска ям при разной полноте."""
-    ranked = [
-        (float(score), image, box)
-        for image, (scores, boxes) in enumerate(predictions)
-        for score, box in zip(scores, boxes)
-    ]
-    ranked.sort(key=lambda item: -item[0])
-    matches = [np.zeros(len(boxes), dtype=bool) for boxes in truth]
-    true_positive = []
-    for _, image, box in ranked:
-        available = np.flatnonzero(~matches[image])
-        overlap = iou(box, truth[image][available])
-        success = len(overlap) > 0 and overlap.max() >= threshold
-        if success:
-            matches[image][available[overlap.argmax()]] = True
-        true_positive.append(success)
-    if not true_positive:
+def correct_detections(scores, boxes, truth, thresholds):
+    """Сопоставляет рамки одного кадра с разметкой при разных порогах."""
+    correct = np.zeros((len(scores), len(thresholds)), dtype=bool)
+    if not len(truth):
+        return correct
+    overlap = iou(boxes[:, None], truth)
+    order = np.argsort(-scores, kind="stable")
+    for column, threshold in enumerate(thresholds):
+        available = overlap.copy()
+        for row in order:
+            best = available[row].argmax()
+            if available[row, best] >= threshold:
+                correct[row, column] = True
+                available[:, best] = 0
+    return correct
+
+
+def average_precision(correct, total):
+    """Усредняет лучшую точность на 101 уровне полноты."""
+    if not len(correct) or not total:
         return 0.0
-    tp = np.cumsum(true_positive)
-    recall = tp / sum(len(boxes) for boxes in truth)
-    precision = tp / np.arange(1, len(tp) + 1)
-    return float(
-        np.mean(
-            [
-                precision[recall >= level].max(initial=0.0)
-                for level in np.linspace(0, 1, 101)
-            ]
-        )
-    )
+    hits = np.cumsum(correct)
+    recall = hits / total
+    precision = hits / np.arange(1, len(hits) + 1)
+    best = np.maximum.accumulate(precision[::-1])[::-1]
+    positions = np.searchsorted(recall, np.linspace(0, 1, 101))
+    return float(np.append(best, 0.0)[positions].mean())
+
+
+def detection_scores(predictions, truth, thresholds):
+    """Считает среднюю точность по всем снимкам для каждого порога."""
+    scores, matches = [], []
+    for (confidence, boxes), labels in zip(predictions, truth, strict=True):
+        scores.extend(confidence)
+        matches.append(correct_detections(confidence, boxes, labels, thresholds))
+    if not scores:
+        return [0.0] * len(thresholds)
+    order = np.argsort(-np.asarray(scores), kind="stable")
+    ranked = np.concatenate(matches)[order]
+    total = sum(len(labels) for labels in truth)
+    return [average_precision(column, total) for column in ranked.T]
 
 
 def matched_boxes(first, second):

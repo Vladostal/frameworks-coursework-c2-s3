@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from io import BytesIO
 
+import cv2
 import numpy as np
 from common import new_folder
 from generation import Journal
@@ -17,6 +18,7 @@ from image_utils import (
     check_box,
     local_device,
     original_selection,
+    parse_label,
     read_label,
     read_sources,
 )
@@ -32,6 +34,17 @@ NEGATIVE = (
     "drawing, render, cartoon, rectangle, pasted cutout, watermark, text, car, "
     "person, surreal, blurred edges, patch, manhole"
 )
+
+
+def annotated_boxes(path):
+    """Читает рамки и запоминает номера тех, что построены по контурам."""
+    boxes, contours = [], []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        bounds, points = parse_label(line, strict=False)
+        if points:
+            contours.append(len(boxes))
+        boxes.extend(bounds)
+    return boxes, contours
 
 
 def load(source):
@@ -105,17 +118,37 @@ def adjust_light(image, brightness, contrast):
     return ImageEnhance.Contrast(image).enhance(contrast)
 
 
-def copy_paste(base, donor, seed):
+def check_background(image, params):
+    """Отсекает слишком пёстрые, тёмные и светлые места до вставки."""
+    x, y = params["paste_xy"]
+    w, h = params["patch_wh"]
+    if y + h / 2 < 0.36 * image.height:
+        raise Reject("high_placement")
+    area = np.asarray(image.crop((x - 14, y - 14, x + w + 14, y + h + 14)))
+    gray = cv2.cvtColor(area, cv2.COLOR_RGB2GRAY)
+    if not 65 <= gray.mean() <= 185 or gray.std() > 22:
+        raise Reject("background_contrast")
+    if np.ptp(area.mean(axis=(0, 1))) > 29:
+        raise Reject("background_color")
+
+
+def copy_paste(base, donor, seed, polygon_index=None, centered=False):
     """Переносит одну яму на другой кадр и обновляет рамки."""
     rng = random.Random(seed)
     image, boxes, _ = load(base)
     di, _, polys = load(donor)
     if not polys:
         raise Reject("donor_without_polygon")
-    pi = rng.randrange(len(polys))
+    pi = rng.randrange(len(polys)) if polygon_index is None else polygon_index
     patch, mask = patch_from_polygon(di, polys[pi])
     w, h = image.size
-    scale = rng.uniform(0.65, 1.1) * w / di.width
+    low, high = 0.65, 1.1
+    if centered:
+        low = max(low, 25 / min(patch.size))
+        high = min(high, 190 / patch.width, 180 / patch.height)
+        if low > high:
+            raise Reject("paste_size")
+    scale = rng.uniform(low, high) * w / di.width
     pw, ph = round(patch.width * scale), round(patch.height * scale)
     if min(pw, ph) < 12 or pw > w * 0.38 or ph > h * 0.30:
         raise Reject("paste_size")
@@ -130,6 +163,11 @@ def copy_paste(base, donor, seed):
         )
         x = rng.randint(int(0.13 * w), int(0.87 * w) - pw)
         y = int((ycenter + rng.uniform(-0.075, 0.12)) * h - ph / 2)
+        if centered:
+            if not 0.28 <= (x + pw / 2) / w <= 0.72:
+                continue
+            if (y + ph / 2) / h < 0.425 or y + ph > h * 0.85:
+                continue
         if y < max(2, h * 0.2) or y + ph > h - 2:
             continue
         box = (x / w, y / h, (x + pw) / w, (y + ph) / h)
@@ -139,6 +177,8 @@ def copy_paste(base, donor, seed):
     else:
         raise Reject("no_nonoverlapping_road_placement")
     check_box(box)
+    if centered:
+        check_background(image, {"paste_xy": (x, y), "patch_wh": (pw, ph)})
     # Смягчаем края вставки.
     alpha = mask.filter(
         ImageFilter.GaussianBlur(radius=min(5.0, max(1.0, min(pw, ph) * 0.055)))
@@ -165,6 +205,13 @@ def copy_paste(base, donor, seed):
             255,
         ).astype("uint8")
     )
+    if centered:
+        # Плавно сводим прозрачность к нулю на границе вырезки.
+        yy, xx = np.indices((ph, pw))
+        border = np.minimum(np.minimum(xx, pw - 1 - xx), np.minimum(yy, ph - 1 - yy))
+        fade = np.clip(border / max(3, min(pw, ph) * 0.09), 0, 1)
+        alpha = Image.fromarray((np.asarray(alpha) * fade).astype("uint8"))
+    image = image.copy()
     image.paste(patch, (x, y), alpha)
     boxes = boxes + [box]
     brightness = rng.uniform(0.88, 1.12)
@@ -175,6 +222,7 @@ def copy_paste(base, donor, seed):
         image = ImageOps.mirror(image)
         boxes = [(1 - b[2], b[1], 1 - b[0], b[3]) for b in boxes]
     params = {
+        "centered": centered,
         "donor_file": donor.name,
         "donor_fold": donor.fold,
         "base_fold": base.fold,
@@ -402,7 +450,7 @@ def create_image(base, donors, generator, seed, rng):
         donor = rng.choice(donors)
         if donor.file == base.file:
             raise Reject("same_base_and_donor")
-        return copy_paste(base, donor, seed)
+        return copy_paste(base, donor, seed, centered=True)
     image, boxes, params = generator(base, seed)
     brightness = rng.uniform(0.91, 1.09)
     contrast = rng.uniform(0.92, 1.08)
@@ -411,9 +459,9 @@ def create_image(base, donors, generator, seed, rng):
     return image, boxes, params
 
 
-def save_image(journal, index, base, seed, method, image, boxes, params):
+def save_image(journal, index, base, seed, method, image, boxes, params, slot=None):
     """Записывает кадр, его рамки и параметры обработки."""
-    name = f"img_{len(journal.rows) + 1:06d}"
+    name = f"img_{slot or len(journal.rows) + 1:06d}"
     path = journal.folder / "images" / (name + ".jpg")
     labels = journal.folder / "labels" / (name + ".txt")
     lines = list(yolo_lines(boxes))
@@ -422,6 +470,8 @@ def save_image(journal, index, base, seed, method, image, boxes, params):
     with Image.open(buffer) as saved:
         if method == METHODS[0]:
             check_placement(saved, params)
+            with Image.open(base.file) as source:
+                check_background(source.convert("RGB"), params)
         check_image(saved, boxes)
         duplicate = index.reason(saved)
         if duplicate:
@@ -439,10 +489,37 @@ def save_image(journal, index, base, seed, method, image, boxes, params):
     }
 
 
+class Diversity:
+    """Ограничивает повтор фона и вырезанного контура."""
+
+    MAX_PER_CONTOUR = 30
+
+    def __init__(self):
+        """Считает только принятые вставки."""
+        self.backgrounds = Counter()
+        self.contours = Counter()
+
+    def check(self, name, params):
+        """Разрешает до трёх вставок на фон и до 30 на контур."""
+        if self.backgrounds[name] >= 3:
+            raise Reject("background_limit")
+        if (
+            self.contours[params["donor_file"], params["polygon_index"]]
+            >= self.MAX_PER_CONTOUR
+        ):
+            raise Reject("contour_limit")
+
+    def add(self, name, params):
+        """Учитывает фото после всех проверок."""
+        self.backgrounds[name] += 1
+        self.contours[params["donor_file"], params["polygon_index"]] += 1
+
+
 def generate(args):
     """Собирает два набора фотографий и протокол отбора."""
     index = ImageIndex()
     eligible, donors, rejected = source_pool(index)
+    diversity = Diversity()
     folder = new_folder("images")
     (folder / "images").mkdir()
     (folder / "labels").mkdir()
@@ -469,9 +546,13 @@ def generate(args):
                 try:
                     image, boxes, params = create_image(base, donors, generator, seed, rng)
                     generated = True
+                    if method == METHODS[0]:
+                        diversity.check(base.name, params)
                     row = save_image(
                         journal, index, base, seed, method, image, boxes, params
                     )
+                    if method == METHODS[0]:
+                        diversity.add(base.name, params)
                 except Reject as error:
                     reason = str(error)
                     generated = generated or error.generated
@@ -486,20 +567,66 @@ def generate(args):
     return folder
 
 
+def image_features(frames, model, device):
+    """Получает по 2048 признаков сети Inception для каждого снимка."""
+    import torch
+
+    batches = []
+    with torch.inference_mode():
+        for start in range(0, len(frames), 16):
+            batch = []
+            for frame in frames[start : start + 16]:
+                with Image.open(frame) as image:
+                    pixels = np.array(image.convert("RGB"))
+                tensor = torch.from_numpy(pixels).permute(2, 0, 1).float() / 255
+                resized = torch.nn.functional.interpolate(
+                    tensor[None], size=(299, 299), mode="bilinear", align_corners=False
+                )
+                batch.append(resized)
+            features = model(torch.cat(batch).to(device))[0]
+            batches.append(features.flatten(1).cpu().numpy())
+    return np.concatenate(batches).astype(float)
+
+
+def frechet_distance(first, second):
+    """Считает расстояние Фреше по средним и ковариациям признаков."""
+    from scipy.linalg import sqrtm
+
+    delta = first.mean(axis=0) - second.mean(axis=0)
+    left = np.cov(first, rowvar=False)
+    right = np.cov(second, rowvar=False)
+    root = sqrtm(left @ right)
+    if not np.isfinite(root).all() or np.max(np.abs(root.diagonal().imag)) > 1e-3:
+        raise ArithmeticError("Не удалось вычислить корень из матрицы ковариаций")
+    distance = delta @ delta + np.trace(left + right - 2 * root.real)
+    return float(distance)
+
+
 def feature_distance(originals, synthetic):
-    """Сравнивает распределения признаков двух наборов фото."""
-    from pytorch_fid.fid_score import (
-        calculate_activation_statistics,
-        calculate_frechet_distance,
-    )
+    """Сравнивает исходные и новые фото по признакам сети Inception."""
     from pytorch_fid.inception import InceptionV3
 
     device = local_device()
-    model = InceptionV3().eval().to(device)
-    stats = []
-    for paths in (originals, synthetic):
-        mean, covariance = calculate_activation_statistics(
-            paths, model, batch_size=16, dims=2048, device=device, num_workers=0
-        )
-        stats.extend([mean, covariance])
-    return calculate_frechet_distance(*stats)
+    model = InceptionV3(resize_input=False).eval().to(device)
+    real = image_features(originals, model, device)
+    added = image_features(synthetic, model, device)
+    return frechet_distance(real, added)
+
+
+def image_projection(originals, synthetic, seed):
+    """Размещает по 100 снимков из каждой группы на плоскости методом t-SNE."""
+    from image_utils import manual_archive, manual_images
+    from pytorch_fid.inception import InceptionV3
+    from sklearn.manifold import TSNE
+
+    rng = random.Random(seed)
+    real = rng.sample(sorted(originals), 100)
+    added = rng.sample(sorted(synthetic), 100)
+    with manual_archive() as archive:
+        manual = [BytesIO(archive.read(p.as_posix())) for p in manual_images(archive)]
+    if len(manual) != 100:
+        raise ValueError("Ожидалось 100 снимков с ручной разметкой")
+    device = local_device()
+    model = InceptionV3(resize_input=False).eval().to(device)
+    features = image_features(real + manual + added, model, device)
+    return TSNE(perplexity=30, random_state=seed, n_jobs=1).fit_transform(features)

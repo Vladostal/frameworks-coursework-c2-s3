@@ -57,6 +57,8 @@ def compare(scores, reference, output):
     sizes = ["train", "validation"]
     pd.testing.assert_frame_equal(current[sizes], saved[sizes], check_dtype=False)
     metrics = ["score", "noisy", "secondary"]
+    if "equal_steps" in current and current.equal_steps.notna().any():
+        metrics.append("equal_steps")
     gap = (current[metrics] - saved[metrics]) * 100
     scores.to_csv(output / "results.csv", index=False)
     gap.to_csv(output / "difference.csv")
@@ -83,17 +85,35 @@ def plot_scores(scores):
 
 
 def generation_counts(folder):
-    """Показывает число попыток и готовых примеров по каждому способу."""
+    """Сводит итоги отбора, время и самую частую причину отказа."""
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
-    counts = pd.DataFrame(report["methods"]).T
-    counts = counts[["attempted", "generated", "accepted", "rejected"]].astype(int)
-    counts.columns = ["Попытки", "Создано", "Принято", "Отклонено попыток"]
-    return counts
+    labels = {
+        "near_source": "Почти копия",
+        "emotion_changed_or_uncertain": "Не совпала эмоция",
+        "no_nonoverlapping_road_placement": "Нет места для ямы",
+        "paste_size": "Размер вставки",
+        "small_inpainting_mask": "Малая маска",
+    }
+    rows = {}
+    for method, result in report["methods"].items():
+        reasons = result["reasons"]
+        common = max(reasons, key=reasons.get, default=None)
+        cause = labels.get(common, common)
+        rows[method] = {
+            "Попытки": result["attempted"],
+            "Создано": result["generated"],
+            "Принято": result["accepted"],
+            "Отклонено попыток": result["rejected"],
+            "Время, с": result.get("batch_seconds_sum", result.get("seconds")),
+            "Частая причина": f"{cause} ({reasons[common]})" if common else "Нет отказов",
+        }
+    return pd.DataFrame.from_dict(rows, orient="index")
 
 
-def plot_groups(task):
+def plot_groups(task, points=None):
     """Показывает сходство примеров на плоскости по готовым координатам."""
-    points = np.loadtxt(RESULTS / f"{task}.csv", delimiter=",")
+    if points is None:
+        points = np.loadtxt(RESULTS / f"{task}.csv", delimiter=",")
     labels = ["Исходные", "Ручные", "Синтетика"]
     _, ax = plt.subplots(figsize=(8, 4), layout="constrained")
     for group, label, color in zip(np.split(points, 3), labels, COLORS):

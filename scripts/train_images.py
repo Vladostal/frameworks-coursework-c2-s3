@@ -1,6 +1,7 @@
 """Обучение детектора ям с нуля и проверка устойчивости к шуму."""
 
 import math
+import random
 import tempfile
 from pathlib import Path
 from time import perf_counter
@@ -19,8 +20,8 @@ from common import (
 from image_utils import (
     SIZE,
     CenterDetector,
-    average_precision,
     decode,
+    detection_scores,
     label_path,
     load_examples,
     local_device,
@@ -35,6 +36,9 @@ from torch.utils.data import DataLoader
 
 BATCH = 8
 EPOCHS = 18
+BASE_SIZE = 3000
+STEPS = math.ceil(BASE_SIZE / BATCH)
+BUDGET = STEPS * EPOCHS
 
 
 def pairs(rows):
@@ -60,8 +64,8 @@ def image_folds(manual):
 
 
 @torch.no_grad()
-def score(model, images, truth, sigma):
-    """Считает среднюю точность при десяти порогах перекрытия рамок."""
+def score(model, images, truth, sigma, full=True):
+    """Считает среднюю точность поиска ям при одном или десяти порогах."""
     rng = torch.Generator().manual_seed(SEED)
     predictions = []
     for batch in images.split(BATCH):
@@ -70,14 +74,14 @@ def score(model, images, truth, sigma):
             noise = torch.randn(pixels.shape, generator=rng)
             pixels = (pixels + sigma * noise).clamp(0, 1)
         predictions.extend(decode(*model(pixels)))
-    values = [
-        average_precision(predictions, truth, threshold)
-        for threshold in np.linspace(0.5, 0.95, 10)
-    ]
+    thresholds = np.linspace(0.5, 0.95, 10) if full else [0.5]
+    values = detection_scores(predictions, truth, thresholds)
+    if not full:
+        return values[0]
     return values[0], float(np.mean(values))
 
 
-def epoch_loss(model, loader, device, optimizer=None):
+def epoch_loss(model, loader, device, optimizer=None, on_step=None):
     """Считает ошибку за один проход и при обучении обновляет веса."""
     training = optimizer is not None
     model.train(training)
@@ -92,10 +96,24 @@ def epoch_loss(model, loader, device, optimizer=None):
             if training:
                 loss.backward()
                 optimizer.step()
+                if on_step is not None:
+                    on_step()
             total += loss.item()
     if not math.isfinite(total):
         raise FloatingPointError("Ошибка модели вышла за допустимый диапазон")
     return total / len(loader)
+
+
+def monitor_sample(validation, fold):
+    """Берёт по одному фото из 128 разных проверочных групп."""
+    groups = {}
+    files = {path: (path, label) for path, label in validation}
+    for row in photo_rows():
+        path = PHOTOS / row["file"]
+        if path in files:
+            groups.setdefault(row["group_id"], []).append(files[path])
+    rng = random.Random(SEED + fold)
+    return [rng.choice(group) for group in rng.sample(list(groups.values()), 128)]
 
 
 def fit_detector(paths, check, initial, device):
@@ -110,37 +128,65 @@ def fit_detector(paths, check, initial, device):
     detector.load_state_dict(initial)
     detector.to(device)
     optimizer = torch.optim.AdamW(detector.parameters(), lr=0.001, weight_decay=0.0001)
-    curve = []
+    curve, progress = [], []
+    step = 0
+    fixed = None
+
+    def track():
+        """Сравнивает ошибку через одинаковое число обновлений весов."""
+        nonlocal step, fixed
+        step += 1
+        if step % STEPS or step > BUDGET:
+            return
+        loss = epoch_loss(detector, check, device)
+        progress.append({"step": step, "validation128": loss})
+        if step == BUDGET:
+            fixed = {
+                name: value.cpu().clone() for name, value in detector.state_dict().items()
+            }
+        detector.train()
+
     start = perf_counter()
     for epoch in range(1, EPOCHS + 1):
-        train = epoch_loss(detector, loader, device, optimizer)
+        train = epoch_loss(detector, loader, device, optimizer, track)
         validation = epoch_loss(detector, check, device)
         curve.append({"epoch": epoch, "train": train, "validation128": validation})
-    return detector.cpu().eval(), curve, perf_counter() - start
+    return detector.cpu().eval(), curve, perf_counter() - start, progress, fixed
 
 
-def train_images(output):
+def train_images(output, include=None):
     """Обучает все варианты и сохраняет веса и кривые ошибок."""
     device = local_device()
     torch.set_num_threads(4)
     torch.use_deterministic_algorithms(True)
     torch.manual_seed(SEED)
     initial = CenterDetector().state_dict()
-    records, curves = [], []
+    records, curves, steps = [], [], []
     with tempfile.TemporaryDirectory() as folder:
         manual = manual_pairs(Path(folder))
         for fold, variants, validation in image_folds(manual):
             images, truth = load_examples(validation, encode=False)
             check = DataLoader(
-                load_examples(validation[:128], encode=True), batch_size=BATCH
+                load_examples(monitor_sample(validation, fold), encode=True),
+                batch_size=BATCH,
             )
             for name, paths in variants.items():
-                model, curve, elapsed = fit_detector(paths, check, initial, device)
+                if include is not None and name not in include:
+                    continue
+                model, curve, elapsed, progress, fixed = fit_detector(
+                    paths, check, initial, device
+                )
                 checkpoint = {"state_dict": model.state_dict(), "input_size": SIZE}
                 torch.save(checkpoint, output / f"{fold}_{name}.pt")
                 memory = peak_memory()
                 clean, secondary = score(model, images, truth, 0)
-                noisy, _ = score(model, images, truth, NOISE)
+                noisy = score(model, images, truth, NOISE, full=False)
+                model.load_state_dict(fixed)
+                equal = (
+                    clean if name == "base" else score(model, images, truth, 0, full=False)
+                )
+                steps.extend(dict(fold=fold, variant=name, **row) for row in progress)
+                pd.DataFrame(steps).to_csv(output / "steps.csv", index=False)
                 records.append(
                     {
                         "task": "images",
@@ -151,11 +197,13 @@ def train_images(output):
                         "score": clean,
                         "secondary": secondary,
                         "noisy": noisy,
+                        "equal_steps": equal,
                         "seconds": elapsed,
                         "process_rss_bytes": memory,
                     }
                 )
                 curves.extend(dict(fold=fold, variant=name, **row) for row in curve)
                 pd.DataFrame(curves).to_csv(output / "loss.csv", index=False)
+                pd.DataFrame(records).to_csv(output / "results.csv", index=False)
                 print(f"Разбиение {fold}, набор {name}, точность {clean:.2%}")
     return records, pd.DataFrame(curves)
